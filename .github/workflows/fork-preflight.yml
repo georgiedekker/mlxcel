@@ -1,0 +1,58 @@
+name: Fork preflight (macOS hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch/ref to check out and test
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure the Metal compiler is usable
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/probe.metal" <<'METAL'
+          #include <metal_stdlib>
+          using namespace metal;
+          kernel void probe(device float *x [[buffer(0)]]) { x[0] = 1.0f; }
+          METAL
+          probe() { xcrun -sdk macosx metal -c "$RUNNER_TEMP/probe.metal" -o "$RUNNER_TEMP/probe.air"; }
+          if probe; then echo "Metal compiler OK: $(xcrun -f metal)"; exit 0; fi
+          xcodebuild -downloadComponent MetalToolchain || true
+          probe
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "target"
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (gated slice + tests)
+        run: cargo clippy -p mlxcel --lib --tests --features metal,accelerate -- -D warnings
+
+      - name: Workspace type-check (all targets)
+        run: cargo check --workspace --all-targets --features metal,accelerate
+
+      - name: Targeted tests
+        run: cargo test --profile test-fast --features metal,accelerate -p mlxcel --lib minicpm5_moe -- --test-threads=1
