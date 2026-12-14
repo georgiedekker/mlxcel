@@ -1,0 +1,31 @@
+name: Fork check (Linux hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch/ref to check out and type-check
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "target"
+      - name: Type-check mlxcel lib and tests (CPU, no GPU feature)
+        run: cargo check -p mlxcel --lib --tests
