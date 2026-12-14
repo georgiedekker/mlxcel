@@ -38,6 +38,7 @@ jobs:
           set -euo pipefail
           cargo test -p mlxcel --lib minicpm5_moe -- --test-threads=1
           cargo test -p mlxcel --lib minicpm5_tool_tests -- --test-threads=1
+          cargo test -p mlxcel --lib server::tool_calls -- --test-threads=1
           cargo test -p mlxcel --lib minicpm5_moe_model_type_is_detected -- --test-threads=1
           cargo test -p mlxcel --lib rope_parameters_lift_tests -- --test-threads=1
           cargo test -p mlxcel --lib batched_decode_coverage_tests -- --test-threads=1
