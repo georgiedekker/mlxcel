@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
 
@@ -20,7 +21,7 @@ use super::{
     StreamingDecodeState, build_generation_result, decode_request_images,
     decode_request_images_with_limits, encode_ordered_media_prompt,
     materialize_phi4mm_ordered_prompt, merge_config_stop_tokens, preprocess_server_audio,
-    require_single_server_audio_clip, resolve_end_of_turn_token_id,
+    record_worker_load_failure, require_single_server_audio_clip, resolve_end_of_turn_token_id,
     resolve_worker_effective_max_kv_size, resolve_xtc_newline_token_ids,
     tokenize_inkling_ordered_media_prompt,
 };
@@ -68,6 +69,37 @@ fn encode_test_text(text: &str, add_special: bool) -> anyhow::Result<Vec<i32>> {
     }
     tokens.extend(text.bytes().map(i32::from));
     Ok(tokens)
+}
+
+#[test]
+fn worker_load_failure_reload_clears_loaded_and_sleeping_and_requests_exit() {
+    let chat_unavailable = AtomicBool::new(false);
+    let loaded = AtomicBool::new(true);
+    let sleeping = AtomicBool::new(true);
+    assert!(
+        record_worker_load_failure(true, &chat_unavailable, &loaded, &sleeping),
+        "a reload failure must tell the worker to exit for a supervised restart"
+    );
+    assert!(chat_unavailable.load(Ordering::Acquire));
+    assert!(
+        !loaded.load(Ordering::Acquire),
+        "/health must not keep reporting ready after a failed reload"
+    );
+    assert!(!sleeping.load(Ordering::Acquire));
+}
+
+#[test]
+fn worker_load_failure_startup_keeps_the_historical_terminal_state() {
+    let chat_unavailable = AtomicBool::new(false);
+    let loaded = AtomicBool::new(false);
+    let sleeping = AtomicBool::new(false);
+    assert!(
+        !record_worker_load_failure(false, &chat_unavailable, &loaded, &sleeping),
+        "a first-load failure keeps the existing startup-failure path"
+    );
+    assert!(chat_unavailable.load(Ordering::Acquire));
+    assert!(!loaded.load(Ordering::Acquire));
+    assert!(!sleeping.load(Ordering::Acquire));
 }
 
 #[test]
