@@ -244,6 +244,48 @@ pub(crate) fn resolve_worker_effective_max_kv_size(
     })
 }
 
+/// Record a model-load failure for the batched worker and report whether the
+/// worker must exit for a supervised restart.
+///
+/// A first-load failure keeps the historical terminal state: the worker sets
+/// `chat_unavailable` (so generation routes answer 501) and returns while
+/// `loaded` stays `false` (so `/health` keeps answering 503 "Loading model").
+/// A reload failure after idle sleep is different: `sleeping` was cleared when
+/// the wake request arrived and `loaded` still reflects the earlier successful
+/// load, so returning would leave a healthy-looking zombie whose `/health` is
+/// 200 while no worker can serve. This clears `loaded` and `sleeping` and
+/// returns `true` so the caller exits non-zero and the supervisor restarts the
+/// engine.
+pub(crate) fn record_worker_load_failure(
+    had_loaded_model: bool,
+    chat_unavailable: &AtomicBool,
+    loaded: &AtomicBool,
+    sleeping: &AtomicBool,
+) -> bool {
+    chat_unavailable.store(true, Ordering::Release);
+    if !had_loaded_model {
+        return false;
+    }
+    loaded.store(false, Ordering::Release);
+    sleeping.store(false, Ordering::Release);
+    true
+}
+
+fn fail_worker_load(
+    had_loaded_model: bool,
+    chat_unavailable: &AtomicBool,
+    loaded: &AtomicBool,
+    sleeping: &AtomicBool,
+) {
+    if record_worker_load_failure(had_loaded_model, chat_unavailable, loaded, sleeping) {
+        tracing::error!(
+            target: "mlxcel::worker",
+            "model reload after idle sleep failed; exiting so the supervisor restarts the engine"
+        );
+        std::process::exit(1);
+    }
+}
+
 pub(crate) fn spawn_model_worker_with_batch_config(
     model_path: PathBuf,
     adapter_path: Option<PathBuf>,
@@ -280,6 +322,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
             // `load_model()` around its own task queue.
             let mut request_rx = request_rx;
             let mut pending_request: Option<ModelRequest> = None;
+            // Distinguishes a cold startup load from a reload after idle
+            // sleep: only the latter runs with `loaded` already true, and its
+            // failure must exit rather than leave a zombie.
+            let mut has_loaded_model = false;
             // One per worker (that is, per model): the scheduler rebuilt on
             // every wake shares it, so the context-shift fallback warning is
             // logged once per model, not once per process (issue #2783).
@@ -387,8 +433,13 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         if let Err(message) =
                             crate::models::rope_overrides::verify_applied(&worker_model_id)
                         {
-                            chat_unavailable.store(true, Ordering::Release);
                             tracing::error!("{message}");
+                            fail_worker_load(
+                                has_loaded_model,
+                                &chat_unavailable,
+                                &loaded,
+                                &sleeping,
+                            );
                             return;
                         }
                         // Same rule for a b10621 `--image-min-tokens` /
@@ -399,8 +450,13 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         if let Err(message) =
                             crate::vision::image_token_overrides::verify_applied(&worker_model_id)
                         {
-                            chat_unavailable.store(true, Ordering::Release);
                             tracing::error!("{message}");
+                            fail_worker_load(
+                                has_loaded_model,
+                                &chat_unavailable,
+                                &loaded,
+                                &sleeping,
+                            );
                             return;
                         }
                         snapshot_reuse_capable
@@ -408,8 +464,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         (model, tokenizer)
                     }
                     Err(err) => {
-                        chat_unavailable.store(true, Ordering::Release);
                         tracing::error!("Failed to load model: {err}");
+                        fail_worker_load(has_loaded_model, &chat_unavailable, &loaded, &sleeping);
                         return;
                     }
                 };
@@ -439,10 +495,15 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                                         &model, &drafter,
                                     )
                                 {
-                                    chat_unavailable.store(true, Ordering::Release);
                                     tracing::error!(
                                         "Refusing the full-model drafter {}: {problem}",
                                         draft_path.display()
+                                    );
+                                    fail_worker_load(
+                                        has_loaded_model,
+                                        &chat_unavailable,
+                                        &loaded,
+                                        &sleeping,
                                     );
                                     return;
                                 }
@@ -457,10 +518,15 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                                 Some(drafter)
                             }
                             Err(err) => {
-                                chat_unavailable.store(true, Ordering::Release);
                                 tracing::error!(
                                     "Failed to load the full-model drafter from {}: {err}",
                                     draft_path.display()
+                                );
+                                fail_worker_load(
+                                    has_loaded_model,
+                                    &chat_unavailable,
+                                    &loaded,
+                                    &sleeping,
                                 );
                                 return;
                             }
@@ -471,6 +537,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // `/health` turns ready only once the drafter is up too, so a
                 // refused or failed drafter never reads as a healthy server.
                 loaded.store(true, Ordering::Release);
+                has_loaded_model = true;
 
                 // DiffusionGemma (issue #217 phase 3): block-diffusion models are
                 // model-owned single-stream generators (`supports_batching() == false`)
@@ -910,23 +977,40 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // default) and `Router` run the standard loop, byte-identical to before
                 // (the dedicated router front lands in a later step).
                 use crate::distributed::disaggregated::ServingMode;
-                match sched_config.serving_mode {
-                    ServingMode::PrefillOnly | ServingMode::DecodeOnly => {
-                        if !run_disaggregated_serving_role(
-                            &mut scheduler,
-                            sched_config.serving_mode,
-                            sched_config.serving_bind,
-                            &sched_config.decode_peers,
-                            sched_config.cluster_auth.clone(),
-                        ) {
-                            scheduler.serve();
+                loop {
+                    match sched_config.serving_mode {
+                        ServingMode::PrefillOnly | ServingMode::DecodeOnly => {
+                            if !run_disaggregated_serving_role(
+                                &mut scheduler,
+                                sched_config.serving_mode,
+                                sched_config.serving_bind,
+                                &sched_config.decode_peers,
+                                sched_config.cluster_auth.clone(),
+                            ) {
+                                scheduler.serve();
+                            }
                         }
+                        ServingMode::Hybrid | ServingMode::Router => scheduler.serve(),
                     }
-                    ServingMode::Hybrid | ServingMode::Router => scheduler.serve(),
-                }
 
-                // The loop ends here unless the idle window expired. A serving
-                // role, whose own loop returns on transport close, never sleeps.
+                    // Leave the serving loop unless the idle window expired. A
+                    // serving role, whose own loop returns on transport close,
+                    // never sleeps.
+                    if !scheduler.idle_sleep_due() {
+                        break;
+                    }
+                    // Sleep-boundary race: a request may arrive between the idle
+                    // timer expiring and the worker dropping the model. Admit it
+                    // and keep serving on the loaded weights instead of paying a
+                    // full unload→reload for a request that is already queued.
+                    if !scheduler.resume_serving_if_request_pending() {
+                        break;
+                    }
+                }
+                // A request at the sleep boundary cleared `idle_sleep_due` and
+                // kept the inner loop serving; a shutdown or closed channel also
+                // clears it, while a truly idle scheduler leaves it set and falls
+                // through to the sleep path below.
                 if !scheduler.idle_sleep_due() {
                     break;
                 }

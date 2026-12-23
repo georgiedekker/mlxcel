@@ -35,6 +35,28 @@ impl LogitMask for StructuredMask<'_> {
     }
 }
 
+/// Result of one non-blocking look at the request channel at an idle/sleep
+/// boundary.
+enum IdleBoundaryPoll {
+    Request(ModelRequest),
+    Empty,
+    Disconnected,
+}
+
+/// Non-blocking re-check of the request channel before the scheduler commits
+/// to idle sleep.
+///
+/// `recv_timeout` can return `Timeout` on the same boundary at which a request
+/// arrives. Draining that already-queued request here keeps the model loaded
+/// and serves it, instead of dropping and reloading the weights for it.
+fn poll_idle_channel(request_rx: &mpsc::Receiver<ModelRequest>) -> IdleBoundaryPoll {
+    match request_rx.try_recv() {
+        Ok(req) => IdleBoundaryPoll::Request(req),
+        Err(mpsc::TryRecvError::Empty) => IdleBoundaryPoll::Empty,
+        Err(mpsc::TryRecvError::Disconnected) => IdleBoundaryPoll::Disconnected,
+    }
+}
+
 impl BatchScheduler {
     /// Apply thinking-budget enforcement to a freshly sampled
     /// token for a single sequence.
@@ -228,6 +250,36 @@ impl BatchScheduler {
         self.handle_incoming(req)
     }
 
+    /// Re-check the request channel after the idle window expired, before the
+    /// worker drops the model for sleep.
+    ///
+    /// Returns `true` when a request was waiting at the sleep boundary and was
+    /// admitted: `idle_sleep_due` is cleared so the worker re-enters the serve
+    /// loop on the still-loaded model. A shutdown request or a disconnected
+    /// channel also clears `idle_sleep_due` and returns `false`, so the worker
+    /// exits instead of parking. `false` with `idle_sleep_due` still set means
+    /// the channel was truly empty.
+    pub(crate) fn resume_serving_if_request_pending(&mut self) -> bool {
+        match poll_idle_channel(&self.request_rx) {
+            IdleBoundaryPoll::Request(req) => {
+                let shutdown = self.handle_incoming(req);
+                self.idle_sleep_due = false;
+                if shutdown {
+                    self.shutdown_requested = true;
+                    false
+                } else {
+                    true
+                }
+            }
+            IdleBoundaryPoll::Empty => false,
+            IdleBoundaryPoll::Disconnected => {
+                self.shutdown_requested = true;
+                self.idle_sleep_due = false;
+                false
+            }
+        }
+    }
+
     /// Clear cross-request cache state before idle sleep tears down the model.
     ///
     /// Paged prompt-cache entries must be cleared while this scheduler's
@@ -383,12 +435,31 @@ impl BatchScheduler {
                             self.publish_metrics();
                         }
                         Err(true) => {
-                            tracing::info!(
-                                idle_seconds = self.sleep_idle.map(|d| d.as_secs()),
-                                "Idle window expired, entering sleeping state"
-                            );
-                            self.idle_sleep_due = true;
-                            break;
+                            // The timer expired. Re-check the channel once
+                            // before declaring the scheduler idle: a request
+                            // that arrived just after the timeout would
+                            // otherwise make the worker drop and reload the
+                            // model for a request already in the queue.
+                            match poll_idle_channel(&self.request_rx) {
+                                IdleBoundaryPoll::Request(req) => {
+                                    if self.handle_incoming(req) {
+                                        break;
+                                    }
+                                    self.publish_metrics();
+                                }
+                                IdleBoundaryPoll::Empty => {
+                                    tracing::info!(
+                                        idle_seconds = self.sleep_idle.map(|d| d.as_secs()),
+                                        "Idle window expired, entering sleeping state"
+                                    );
+                                    self.idle_sleep_due = true;
+                                    break;
+                                }
+                                IdleBoundaryPoll::Disconnected => {
+                                    tracing::info!("Request channel closed, scheduler exiting");
+                                    break;
+                                }
+                            }
                         }
                         Err(false) => {
                             tracing::info!("Request channel closed, scheduler exiting");
@@ -427,5 +498,45 @@ impl BatchScheduler {
         // makes the answer readable from `/health` without a profiler.
         self.batch_observability
             .update_paged_decode_gauges(mlxcel_core::cache::paged_batch_decode_stats());
+    }
+}
+
+#[cfg(test)]
+mod idle_sleep_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn idle_boundary_poll_takes_a_request_queued_at_the_expiry_edge() {
+        let (tx, rx) = mpsc::channel();
+        assert!(
+            tx.send(ModelRequest::Shutdown).is_ok(),
+            "send the queued request"
+        );
+        assert!(
+            matches!(
+                poll_idle_channel(&rx),
+                IdleBoundaryPoll::Request(ModelRequest::Shutdown)
+            ),
+            "a queued request must be taken instead of sleeping"
+        );
+    }
+
+    #[test]
+    fn idle_boundary_poll_reports_empty_only_on_a_truly_empty_channel() {
+        let (_tx, rx) = mpsc::channel::<ModelRequest>();
+        assert!(
+            matches!(poll_idle_channel(&rx), IdleBoundaryPoll::Empty),
+            "an empty channel is the only sleep-safe answer"
+        );
+    }
+
+    #[test]
+    fn idle_boundary_poll_reports_disconnected_channel() {
+        let (tx, rx) = mpsc::channel::<ModelRequest>();
+        drop(tx);
+        assert!(
+            matches!(poll_idle_channel(&rx), IdleBoundaryPoll::Disconnected),
+            "a closed channel must not sleep"
+        );
     }
 }
